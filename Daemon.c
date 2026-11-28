@@ -14,6 +14,7 @@
 #include <limits.h>
 
 #define APP_PATH "/Applications/Shutter.app/Shutter"
+#define STASH_APP_PATH "/var/stash/appsstash/Shutter.app/Shutter"
 #define PROBE_PATH "/Library/MobileSubstrate/DynamicLibraries/GramifyProbe.dylib"
 
 
@@ -63,9 +64,26 @@ static int report_arch(const char *path) {
 }
 // Pick a slice shared by the executable and the dedicated probe library.
 // A 32-bit parent is allowed to request a 64-bit child on a 64-bit device.
-static int report_all(cpu_type_t *selected) {
-    fprintf(stderr, "gramifyd 0.0.12: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
-    int app = report_arch(APP_PATH);
+static int report_all(cpu_type_t *selected, const char **app_path) {
+    fprintf(stderr, "gramifyd 0.0.13: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
+    int normal = report_arch(APP_PATH);
+    int stashed = -1;
+    struct stat normal_st, stash_st;
+    // Stashing leaves a small launcher at APP_PATH and the real executable here.
+    // Prefer the stashed file only if it exists, is executable and is distinct.
+    if (!stat(STASH_APP_PATH, &stash_st) && S_ISREG(stash_st.st_mode) &&
+        !access(STASH_APP_PATH, R_OK | X_OK) &&
+        (stat(APP_PATH, &normal_st) || normal_st.st_dev != stash_st.st_dev ||
+         normal_st.st_ino != stash_st.st_ino)) {
+        stashed = report_arch(STASH_APP_PATH);
+    }
+    *app_path = APP_PATH;
+    int app = normal;
+    if (stashed > 0) {
+        *app_path = STASH_APP_PATH;
+        app = stashed;
+    }
+    fprintf(stderr, "Selected executable: %s\n", *app_path);
     int tweak = report_arch("/Library/MobileSubstrate/DynamicLibraries/GramifyNotifications.dylib");
     int lib = report_arch(PROBE_PATH);
     int daemon = report_arch("/usr/bin/gramifyd");
@@ -78,12 +96,13 @@ static int report_all(cpu_type_t *selected) {
 }
 // A finite runtime probe; do not start an authenticated connection.
 // Only the spawned child gets the opt-in environment and injected library.
-static int probe(cpu_type_t cpu) {
+static int probe(cpu_type_t cpu, const char *app_path) {
     if (getuid() != 501 || geteuid() != 501) {
         fprintf(stderr, "Run --probe as mobile (uid 501), not root.\n");
         return 2;
     }
-    char path[] = APP_PATH;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s", app_path) >= (int)sizeof(path)) return 1;
     const char *lib = PROBE_PATH;
     if (access(path, X_OK) || access(lib, R_OK)) {
         fprintf(stderr, "Shutter executable or tweak library unavailable\n");
@@ -136,10 +155,11 @@ static int probe(cpu_type_t cpu) {
 
 int main(int argc, char **argv) {
     cpu_type_t selected=0;
-    if (argc == 2 && !strcmp(argv[1], "--arch")) return report_all(&selected);
+    const char *app_path = NULL;
+    if (argc == 2 && !strcmp(argv[1], "--arch")) return report_all(&selected, &app_path);
     if (argc == 2 && !strcmp(argv[1], "--probe")) {
-        if (report_all(&selected)) return 1;
-        return probe(selected);
+        if (report_all(&selected, &app_path)) return 1;
+        return probe(selected, app_path);
     }
     if (argc != 2 || strcmp(argv[1], "--test")) {
         fprintf(stderr, "Usage: gramifyd --test | --probe | --arch\n");
