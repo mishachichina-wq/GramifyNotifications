@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <notify.h>
+#include "GNService.h"
 
 // v0.0.8 direct wake experiment: uses the existing Gramify MQTT/TLS socket.
 // No new server, authentication data export or power assertions.
@@ -403,34 +405,21 @@ static void Activate(void) {
     EndTask();
     Register([UIApplication sharedApplication]);
 }
-// Opt-in child-process probe only. No account data, UI, hooks or network.
-// Exit before the normal application entry point is called.
-static void HeadlessProbe(void) {
-    const char *flag = getenv("GN_HEADLESS_PROBE");
-    const char *name = getprogname();
-    if (!flag || strcmp(flag, "1") || !name || strcmp(name, "Shutter")) return;
-    Class realtime = objc_getClass("SHRealtime");
-    Class connection = objc_getClass("SHRealtimeConnection");
-    Class socket = objc_getClass("SHTLSSocket");
-    Class monitor = objc_getClass("SHDirectMonitor");
-    Class settings = objc_getClass("SHSettings");
-    BOOL start = realtime && class_getInstanceMethod(realtime, sel_registerName("start"));
-    BOOL shared = realtime && class_getClassMethod(realtime, sel_registerName("shared"));
-    BOOL event = monitor && class_getInstanceMethod(monitor, sel_registerName("realtimeItem:"));
-    fprintf(stderr, "GN headless probe: pid=%d uid=%d realtime=%d connection=%d tls=%d monitor=%d settings=%d start=%d shared=%d event=%d\n",
-            getpid(), getuid(), realtime!=Nil, connection!=Nil, socket!=Nil, monitor!=Nil, settings!=Nil, start, shared, event);
-    fflush(stderr);
-    _exit(realtime && connection && socket && monitor && settings && start && shared && event ? 73 : 74);
-}
+// Keep a lifetime marker for the normal app; automatically released on force quit.
+static int gnNormalAppFD=-1;
 __attribute__((constructor)) static void Init(void) {
-    HeadlessProbe();
+    if(getenv("GN_HEADLESS_PROBE")||getenv("GN_HEADLESS_CONNECT")||getenv("GN_HEADLESS_NOTIFY")||getenv("GN_HEADLESS_SERVICE")) return;
     @autoreleasepool {
         NSBundle *bundle = [NSBundle mainBundle];
         if (![bundle.bundleIdentifier isEqualToString:@"com.samcejko.shutter"]) return;
+        gnNormalAppFD=GNOpenLock(GN_APP_LOCK);
+        if(gnNormalAppFD>=0 && flock(gnNormalAppFD,LOCK_EX|LOCK_NB)!=0){close(gnNormalAppFD);gnNormalAppFD=-1;}
+        notify_post(GN_APP_EVENT);
+        if(gnNormalAppFD<0) Log(@"Normal app coordination marker unavailable");
         taskID = UIBackgroundTaskInvalid;
         seen = [[NSMutableOrderedSet alloc] init];
         senderNames = [[NSMutableDictionary alloc] init];
-        Log([NSString stringWithFormat:@"0.0.9 headless probe loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
+        Log([NSString stringWithFormat:@"0.0.18 normal app loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note){
             (void)note;
             Activate();

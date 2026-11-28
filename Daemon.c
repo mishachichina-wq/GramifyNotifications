@@ -12,6 +12,7 @@
 #include <mach/machine.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include "GNService.h"
 
 #define APP_PATH "/Applications/Shutter.app/Shutter"
 #define STASH_APP_PATH "/var/stash/appsstash/Shutter.app/Shutter"
@@ -65,7 +66,7 @@ static int report_arch(const char *path) {
 // Pick a slice shared by the executable and the dedicated probe library.
 // A 32-bit parent is allowed to request a 64-bit child on a 64-bit device.
 static int report_all(cpu_type_t *selected, const char **app_path) {
-    fprintf(stderr, "gramifyd 0.0.16: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
+    fprintf(stderr, "gramifyd 0.0.18: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
     int normal = report_arch(APP_PATH);
     int stashed = -1;
     struct stat normal_st, stash_st;
@@ -96,6 +97,8 @@ static int report_all(cpu_type_t *selected, const char **app_path) {
 }
 // A finite runtime probe or explicitly requested connection test.
 // Only the spawned child gets the opt-in environment and injected library.
+static volatile sig_atomic_t stop_requested;
+static void request_stop(int sig) { (void)sig; stop_requested=1; }
 static int probe(cpu_type_t cpu, const char *app_path, int connect_test) {
     if (getuid() != 501 || geteuid() != 501) {
         fprintf(stderr, "Run --probe, --connect-test or --notify-test as mobile (uid 501), not root.\n");
@@ -112,7 +115,7 @@ static int probe(cpu_type_t cpu, const char *app_path, int connect_test) {
     int n = snprintf(dyld, sizeof(dyld), "DYLD_INSERT_LIBRARIES=%s", lib);
     if (n < 0 || (size_t)n >= sizeof(dyld)) return 1;
     char *args[] = {path, NULL};
-    char *env[] = {"PATH=/usr/bin:/bin", "HOME=/var/mobile", "USER=mobile", connect_test==2 ? "GN_HEADLESS_NOTIFY=1" : connect_test ? "GN_HEADLESS_CONNECT=1" : "GN_HEADLESS_PROBE=1", dyld, NULL};
+    char *env[] = {"PATH=/usr/bin:/bin", "HOME=/var/mobile", "USER=mobile", connect_test==3 ? "GN_HEADLESS_SERVICE=1" : connect_test==2 ? "GN_HEADLESS_NOTIFY=1" : connect_test ? "GN_HEADLESS_CONNECT=1" : "GN_HEADLESS_PROBE=1", dyld, NULL};
     pid_t pid = -1;
     posix_spawnattr_t attr;
     int rc = posix_spawnattr_init(&attr);
@@ -127,44 +130,66 @@ static int probe(cpu_type_t cpu, const char *app_path, int connect_test) {
         fprintf(stderr, "probe spawn failed: %s (%d)\n", strerror(rc), rc);
         return 1;
     }
-    int limit = connect_test==2 ? 640 : connect_test ? 80 : 5;
+    int limit = connect_test==3 ? 0 : connect_test==2 ? 640 : connect_test ? 80 : 5;
     fprintf(stderr, "child pid=%d; waiting up to %d seconds\n", pid, limit);
-    for (int i = 0; i < limit; i++) {
-        int status = 0;
-        pid_t ret = waitpid(pid, &status, WNOHANG);
-        if (ret == pid) {
-            if (WIFEXITED(status)) {
-                int code = WEXITSTATUS(status);
-                const char *result = code == 73 ? "runtime classes found" : code == 74 ? "runtime incomplete" : code == 75 ? "Direct event received" : code == 76 ? "MQTT live, no Direct event" : code == 77 ? "no existing session in this process" : code == 78 ? "MQTT not live during test" : "test not confirmed";
-                fprintf(stderr, "child exit=%d (%s)\n", code, result);
-                return (code == 73 || code == 75 || code == 76) ? 0 : 1;
+    struct sigaction action={0};
+    action.sa_handler=request_stop; sigemptyset(&action.sa_mask);
+    sigaction(SIGALRM,&action,NULL);sigaction(SIGINT,&action,NULL);sigaction(SIGTERM,&action,NULL);
+    alarm((unsigned)limit);
+    if(connect_test==3) GNStatus("Service child launched");
+    while (!stop_requested) {
+        int status=0;
+        pid_t ret=waitpid(pid,&status,0);
+        if(ret==pid) {
+            alarm(0);
+            if(WIFEXITED(status)) {
+                if(connect_test==3) {
+                    char msg[64]; snprintf(msg,sizeof(msg),"Service child exited: %d",WEXITSTATUS(status)); GNStatus(msg);
+                }
+                int code=WEXITSTATUS(status);
+                const char *result=code==73?"runtime classes found":code==74?"runtime incomplete":code==75?"Direct event(s) sent to local bridge":code==76?"MQTT live, no Direct event":code==77?"no existing session in this process":code==78?"MQTT not live during test":"test not confirmed";
+                fprintf(stderr,"child exit=%d (%s)\n",code,result);
+                return (code==73 || code==75 || code==76)?0:1;
             }
-            if (WIFSIGNALED(status)) fprintf(stderr, "probe child signal=%d\n", WTERMSIG(status));
+            if(WIFSIGNALED(status)) { fprintf(stderr,"probe child signal=%d\n",WTERMSIG(status)); if(connect_test==3) GNStatus("Service child terminated by signal"); }
             return 1;
         }
-        if (ret < 0 && errno != EINTR) {
-            fprintf(stderr, "waitpid: %s\n", strerror(errno));
-            return 1;
-        }
-        sleep(1);
+        if(ret<0 && errno!=EINTR) {alarm(0);fprintf(stderr,"waitpid: %s\n",strerror(errno));return 1;}
     }
+    alarm(0);
     // Kill only our own child, never the existing Gramify process or SpringBoard.
     kill(pid, SIGKILL);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-    fprintf(stderr, "test timed out; child stopped\n");
+    fprintf(stderr, "test stopped or timed out; child stopped\n");
     return 1;
 }
 
+static int service(void) {
+    if(getuid()!=501 || geteuid()!=501) return 2;
+    // Parent holds the service lock; it is not inherited across exec.
+    int lock=GNOpenLock(GN_SERVICE_LOCK);
+    if(lock<0)return 1;
+    if(flock(lock,LOCK_EX|LOCK_NB)!=0){close(lock);return 0;}
+    if(!GNAppAbsent()){close(lock);return 0;}
+    cpu_type_t cpu=0; const char *path=NULL;
+    GNStatus("0.0.18 automatic service starting");
+    int rc=report_all(&cpu,&path) ? 1 : probe(cpu,path,3);
+    close(lock);return rc;
+}
 int main(int argc, char **argv) {
+    if(argc==2 && !strcmp(argv[1],"--service")) return service();
     cpu_type_t selected=0;
     const char *app_path = NULL;
     if (argc == 2 && !strcmp(argv[1], "--arch")) return report_all(&selected, &app_path);
     if (argc == 2 && (!strcmp(argv[1], "--probe") || !strcmp(argv[1], "--connect-test") || !strcmp(argv[1], "--notify-test"))) {
         if (report_all(&selected, &app_path)) return 1;
-        return probe(selected, app_path, !strcmp(argv[1], "--notify-test") ? 2 : !strcmp(argv[1], "--connect-test"));
+        int mode=!strcmp(argv[1],"--notify-test")?2:!strcmp(argv[1],"--connect-test");
+        int lock=-1;
+        if(mode){lock=GNOpenLock(GN_SERVICE_LOCK);if(lock<0 || flock(lock,LOCK_EX|LOCK_NB)!=0){if(lock>=0)close(lock);fprintf(stderr,"Automatic service already running or lock unavailable\n");return 2;}}
+        int rc=probe(selected,app_path,mode);if(lock>=0)close(lock);return rc;
     }
     if (argc != 2 || strcmp(argv[1], "--test")) {
-        fprintf(stderr, "Usage: gramifyd --test | --probe | --arch | --connect-test | --notify-test\n");
+        fprintf(stderr, "Usage: gramifyd --test | --probe | --arch | --connect-test | --notify-test | --service\n");
         return 2;
     }
     fprintf(stderr, "gramifyd: test in 30 seconds (pid %d)\n", getpid());

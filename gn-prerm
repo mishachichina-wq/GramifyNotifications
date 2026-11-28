@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in remove|upgrade|deconfigure)
+    /bin/launchctl unload /Library/LaunchDaemons/com.gramifynotifications.service.plist >/dev/null 2>&1 || true
+    ;;
+esac
+exit 0

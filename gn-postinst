@@ -1,0 +1,7 @@
+#!/bin/sh
+if [ "$1" = configure ]; then
+    p=/Library/LaunchDaemons/com.gramifynotifications.service.plist
+    /bin/launchctl unload "$p" >/dev/null 2>&1 || true
+    /bin/launchctl load "$p" || echo "GramifyNotifications: automatic service load failed; see installation output" >&2
+fi
+exit 0

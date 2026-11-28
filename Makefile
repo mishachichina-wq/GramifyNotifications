@@ -22,3 +22,10 @@ gramifyd_FILES = Daemon.c
 gramifyd_INSTALL_PATH = /usr/bin
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/tool.mk
+
+# Stage from flat files; no layout folder required for GitHub browser upload.
+before-package::
+	install -d "$(THEOS_STAGING_DIR)/Library/LaunchDaemons" "$(THEOS_STAGING_DIR)/DEBIAN"
+	install -m 0644 com.gramifynotifications.service.plist "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.gramifynotifications.service.plist"
+	install -m 0755 gn-postinst "$(THEOS_STAGING_DIR)/DEBIAN/postinst"
+	install -m 0755 gn-prerm "$(THEOS_STAGING_DIR)/DEBIAN/prerm"
