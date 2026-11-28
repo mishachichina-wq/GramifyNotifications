@@ -7,8 +7,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-// Experimental iOS 9 SpringBoard bridge. Only an explicit local test event
-// can publish a fixed message for Gramify. No remote or arbitrary input.
+// Experimental iOS 9 SpringBoard bridge. Only the two fixed test events
+// can publish a fixed message for Gramify. No message content is accepted.
 static __weak id observedServer;
 static dispatch_queue_t observedInitQueue;
 static __weak id queueOwner;
@@ -19,8 +19,8 @@ static void (*oldLoadProviders)(id,SEL);
 static void (*oldInternalPublish)(id,SEL,id,id,uint64_t);
 static void (*oldPublish)(id,SEL,id,uint64_t);
 static void (*oldPublishRequest)(id,SEL,id,uint64_t);
-static int token;
-static NSTimeInterval lastTest;
+static int token, directToken;
+static NSTimeInterval lastTest, lastDirectTest;
 static void BridgeLog(NSString *line) {
     NSLog(@"[GramifyBridge] %@", line);
     FILE *f = fopen("/var/mobile/GramifyBridge.log", "a");
@@ -78,11 +78,12 @@ static dispatch_queue_t ServerQueue(id server) {
     __unsafe_unretained id *ptr = (__unsafe_unretained id *)dlsym(RTLD_DEFAULT,"__BBServerQueue");
     return ptr ? (dispatch_queue_t)*ptr : nil;
 }
-static void Test(void) {
+static void Test(BOOL direct) {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now-lastTest < 30) return;
-    lastTest = now;
-    BridgeLog(@"Independent test event received");
+    NSTimeInterval *last=direct ? &lastDirectTest : &lastTest;
+    if (now-*last < 5) return;
+    *last = now;
+    BridgeLog(direct ? @"Incoming Direct test event received" : @"Independent test event received");
     id server = observedServer;
     Class cls = objc_getClass("BBServer");
     if (!server && [cls respondsToSelector:@selector(sharedInstance)]) server = ((id(*)(id,SEL))objc_msgSend)(cls,@selector(sharedInstance));
@@ -115,7 +116,7 @@ static void Test(void) {
         NSDate *date = [NSDate date];
         NSString *uid = [[NSProcessInfo processInfo] globallyUniqueString];
         id action = ((id(*)(id,SEL,id,id))objc_msgSend)(acls,@selector(actionWithLaunchBundleID:callblock:),section,nil);
-        if (!b || !action || !SetObject(b,@selector(setSectionID:),section) || !SetObject(b,@selector(setBulletinID:),uid) || !SetObject(b,@selector(setMessage:),@"Daemon test 0.0.7 — Gramify is closed") || !SetObject(b,@selector(setDate:),date) || !SetObject(b,@selector(setDefaultAction:),action)) {
+        if (!b || !action || !SetObject(b,@selector(setSectionID:),section) || !SetObject(b,@selector(setBulletinID:),uid) || !SetObject(b,@selector(setMessage:),(direct ? @"New Direct message — Gramify is closed" : @"Daemon test 0.0.16 — Gramify is closed")) || !SetObject(b,@selector(setDate:),date) || !SetObject(b,@selector(setDefaultAction:),action)) {
             BridgeLog(@"Required bulletin properties missing"); return;
         }
         SetObject(b,@selector(setTitle:),@"Gramify");
@@ -172,7 +173,8 @@ __attribute__((constructor)) static void BridgeInit(void) {
                 class_replaceMethod(cls,@selector(publishBulletinRequest:destinations:),(IMP)PublishRequest,method_getTypeEncoding(m));
             }
         }
-        uint32_t result=notify_register_dispatch("com.gramifynotifications.stage1.test", &token, dispatch_get_main_queue(), ^(int t){ (void)t; Test(); });
-        BridgeLog([NSString stringWithFormat:@"0.0.7 requestfix loaded; BBServer=%d test registration=%u",cls!=Nil,result]);
+        uint32_t result=notify_register_dispatch("com.gramifynotifications.stage1.test", &token, dispatch_get_main_queue(), ^(int t){ (void)t; Test(NO); });
+        uint32_t directResult=notify_register_dispatch("com.gramifynotifications.direct.test", &directToken, dispatch_get_main_queue(), ^(int t){ (void)t; Test(YES); });
+        BridgeLog([NSString stringWithFormat:@"0.0.16 bridge loaded; BBServer=%d test registration=%u direct registration=%u",cls!=Nil,result,directResult]);
     }
 }
