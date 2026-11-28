@@ -3,10 +3,13 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dispatch/dispatch.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <CFNetwork/CFNetwork.h>
+#include <sys/socket.h>
 #include <stdio.h>
 
-// v0.0.5 stage 1: retain the proven bounded UIKit background task.
-// Does not modify Gramify files, SpringBoard, credentials or notification servers.
+// v0.0.8 direct wake experiment: uses the existing Gramify MQTT/TLS socket.
+// No new server, authentication data export or power assertions.
 static UIBackgroundTaskIdentifier taskID;
 static void (*originalBackground)(id, SEL);
 static BOOL (*originalAppActive)(id, SEL);
@@ -63,6 +66,108 @@ static BOOL Hook(Class cls, SEL sel, IMP replacement, IMP *previous) {
     class_replaceMethod(cls, sel, replacement, method_getTypeEncoding(method));
     return YES;
 }
+
+// A non-owning CFStream pair marks the existing TCP connection. Gramify remains
+// the only reader/writer; these streams never read or write application data.
+static volatile int wakeRegistrations;
+static BOOL wakeHooksInstalled;
+static char wakeAssociation;
+static BOOL (*originalTLSConnect)(id,SEL,id,int,BOOL,int,int,id __autoreleasing *);
+static void (*originalTLSClose)(id,SEL);
+static BOOL WakeModeConfigured(void) {
+    id modes = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIBackgroundModes"];
+    return [modes isKindOfClass:[NSArray class]] && [modes containsObject:@"voip"];
+}
+static BOOL WakeRegistered(void) { return __sync_add_and_fetch(&wakeRegistrations,0)>0; }
+@interface GNWakeStreams : NSObject {
+    CFReadStreamRef input;
+    CFWriteStreamRef output;
+    BOOL registered;
+}
+- (BOOL)attach:(int)fd;
+@end
+@implementation GNWakeStreams
+- (BOOL)attach:(int)fd {
+    if(fd<0) return NO;
+    struct sockaddr_storage peer;
+    socklen_t len=sizeof(peer);
+    if(getpeername(fd,(struct sockaddr *)&peer,&len)!=0) return NO;
+    CFStreamCreatePairWithSocket(kCFAllocatorDefault,fd,&input,&output);
+    if(!input || !output) return NO;
+    if(!CFReadStreamSetProperty(input,kCFStreamPropertyShouldCloseNativeSocket,kCFBooleanFalse) ||
+       !CFWriteStreamSetProperty(output,kCFStreamPropertyShouldCloseNativeSocket,kCFBooleanFalse)) return NO;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    BOOL readOK=CFReadStreamSetProperty(input,kCFStreamNetworkServiceType,kCFStreamNetworkServiceTypeVoIP);
+    BOOL writeOK=CFWriteStreamSetProperty(output,kCFStreamNetworkServiceType,kCFStreamNetworkServiceTypeVoIP);
+#pragma clang diagnostic pop
+    Log([NSString stringWithFormat:@"MQTT VoIP properties: read=%d write=%d",readOK,writeOK]);
+    if(!readOK || !writeOK) return NO;
+    BOOL openRead=CFReadStreamOpen(input);
+    BOOL openWrite=CFWriteStreamOpen(output);
+    Log([NSString stringWithFormat:@"MQTT VoIP streams opened: read=%d write=%d",openRead,openWrite]);
+    if(!openRead || !openWrite) return NO;
+    registered=YES;
+    __sync_add_and_fetch(&wakeRegistrations,1);
+    return YES;
+}
+- (void)dealloc {
+    if(registered) __sync_sub_and_fetch(&wakeRegistrations,1);
+    if(input){CFReadStreamClose(input);CFRelease(input);}
+    if(output){CFWriteStreamClose(output);CFRelease(output);}
+}
+@end
+static void DropWakeStreams(id socket) {
+    if(objc_getAssociatedObject(socket,&wakeAssociation)) {
+        objc_setAssociatedObject(socket,&wakeAssociation,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        Log(@"MQTT VoIP registration released");
+    }
+}
+static BOOL TLSConnect(id self,SEL cmd,id host,int port,BOOL verify,int ct,int rt,id __autoreleasing *error) {
+    // Do not change any original connection arguments or certificate checks.
+    DropWakeStreams(self);
+    BOOL ok=originalTLSConnect(self,cmd,host,port,verify,ct,rt,error);
+    if(!ok || ![host isKindOfClass:[NSString class]] || ![host isEqualToString:@"edge-mqtt.facebook.com"]) return ok;
+    if(!WakeModeConfigured()){Log(@"MQTT direct wake disabled: voip missing from Info.plist");return ok;}
+    SEL descriptor=@selector(fileDescriptor);
+    if(![self respondsToSelector:descriptor]) return ok;
+    int fd=((int(*)(id,SEL))objc_msgSend)(self,descriptor);
+    GNWakeStreams *streams=[[GNWakeStreams alloc] init];
+    if([streams attach:fd]) {
+        objc_setAssociatedObject(self,&wakeAssociation,streams,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        Log(@"MQTT wake registration accepted (wake not yet verified)");
+    } else Log(@"MQTT wake registration failed; using normal connection");
+    return ok;
+}
+static void TLSClose(id self,SEL cmd) {
+    DropWakeStreams(self);
+    originalTLSClose(self,cmd);
+}
+static void InstallWakeHooks(void) {
+    if(wakeHooksInstalled || !WakeModeConfigured()) return;
+    Class cls=objc_getClass("SHTLSSocket");
+    SEL connect=@selector(connectToHost:port:verify:connectTimeoutMs:readTimeoutMs:error:);
+    Method cm=class_getInstanceMethod(cls,connect), close=class_getInstanceMethod(cls,@selector(close));
+    Method fd=class_getInstanceMethod(cls,@selector(fileDescriptor));
+    if(!cm || !close || !fd || method_getNumberOfArguments(cm)!=8 || method_getNumberOfArguments(close)!=2 || method_getNumberOfArguments(fd)!=2) {
+        Log(@"MQTT socket hook methods missing");return;
+    }
+    char enc[16]; method_getReturnType(cm,enc,sizeof(enc));
+    if(enc[0]!='c' && enc[0]!='B') {Log(@"MQTT socket hook return mismatch");return;}
+    // Exact armv7 method encoding inspected in Gramify 0.3.21.
+    const char expected[]={'@','i','c','i','i','^'};
+    for(unsigned i=0;i<6;i++) {
+        method_getArgumentType(cm,i+2,enc,sizeof(enc));
+        if(enc[0]!=expected[i] && !(i==2 && enc[0]=='B')) {Log(@"MQTT socket hook argument mismatch");return;}
+    }
+    method_getReturnType(fd,enc,sizeof(enc)); if(enc[0]!='i') return;
+    method_getReturnType(close,enc,sizeof(enc)); if(enc[0]!='v') return;
+    Hook(cls,@selector(close),(IMP)TLSClose,(IMP *)&originalTLSClose);
+    Hook(cls,connect,(IMP)TLSConnect,(IMP *)&originalTLSConnect);
+    wakeHooksInstalled=YES;
+    Log(@"MQTT native socket wake hooks installed");
+}
+
 // Only call cache routines on the main queue. A thread contains SHUser models
 // (pk, fullName, username), not necessarily the complete user in each MQTT item.
 static void EnsureAccountCache(void) {
@@ -172,7 +277,7 @@ static void EndTask(void) {
     if (old != UIBackgroundTaskInvalid) [[UIApplication sharedApplication] endBackgroundTask:old];
 }
 static BOOL AppActive(id self, SEL cmd) {
-    if (taskID != UIBackgroundTaskInvalid && [UIApplication sharedApplication].applicationState == UIApplicationStateBackground) return YES;
+    if ((taskID != UIBackgroundTaskInvalid || WakeRegistered()) && [UIApplication sharedApplication].applicationState == UIApplicationStateBackground) return YES;
     return originalAppActive(self, cmd);
 }
 static void EnterBackground(id self, SEL cmd) {
@@ -185,11 +290,12 @@ static void EnterBackground(id self, SEL cmd) {
     taskID = [app beginBackgroundTaskWithName:@"GramifyNotifications" expirationHandler:^{
         UIBackgroundTaskIdentifier old = taskID;
         taskID = UIBackgroundTaskInvalid;
-        if (app.applicationState == UIApplicationStateBackground) originalBackground(self, cmd);
+        BOOL keep = WakeRegistered();
+        if (app.applicationState == UIApplicationStateBackground && !keep) originalBackground(self, cmd);
         if (old != UIBackgroundTaskInvalid) [app endBackgroundTask:old];
-        Log(@"Background time expired");
+        Log(keep ? @"Background time expired; MQTT wake registration retained" : @"Background time expired; no wake registration");
     }];
-    if (taskID == UIBackgroundTaskInvalid) { originalBackground(self, cmd); return; }
+    if (taskID == UIBackgroundTaskInvalid) { if (!WakeRegistered()) originalBackground(self, cmd); return; }
     Log(@"Background task started");
     Void0(self, @selector(connectIfPossible));
 }
@@ -224,7 +330,7 @@ static void Deliver(NSDictionary *info, NSUInteger unread) {
     UIApplication *app = [UIApplication sharedApplication];
     UIUserNotificationType types = app.currentUserNotificationSettings.types;
     if (types & UIUserNotificationTypeBadge) app.applicationIconBadgeNumber = (NSInteger)unread;
-    if (app.applicationState != UIApplicationStateBackground || taskID == UIBackgroundTaskInvalid) return;
+    if (app.applicationState != UIApplicationStateBackground || (taskID == UIBackgroundTaskInvalid && !WakeRegistered())) return;
     if (!(types & UIUserNotificationTypeAlert)) return;
     if (![String(info[@"op"]) isEqualToString:@"add"]) return;
     NSDictionary *item = Dict(info[@"item"]);
@@ -268,6 +374,7 @@ static void InstallHooks(void) {
         Log(@"Unexpected app version: only permission/test enabled");
         return;
     }
+    InstallWakeHooks();
     Class rt = objc_getClass("SHRealtime"), mon = objc_getClass("SHDirectMonitor");
     Class threadClass = objc_getClass("SHDirectThread");
     if (!threadHooked && threadClass) {
@@ -300,7 +407,7 @@ __attribute__((constructor)) static void Init(void) {
         taskID = UIBackgroundTaskInvalid;
         seen = [[NSMutableOrderedSet alloc] init];
         senderNames = [[NSMutableDictionary alloc] init];
-        Log([NSString stringWithFormat:@"0.0.5 stage1 loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
+        Log([NSString stringWithFormat:@"0.0.8 direct wake loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note){
             (void)note;
             Activate();
