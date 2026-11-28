@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>KeepAlive</key>
-	<false/>
+	<true/>
 	<key>Label</key>
 	<string>com.gramifynotifications.service</string>
 	<key>ProgramArguments</key>
@@ -17,8 +17,6 @@
 	<string>/dev/null</string>
 	<key>StandardOutPath</key>
 	<string>/dev/null</string>
-	<key>StartInterval</key>
-	<integer>120</integer>
 	<key>ThrottleInterval</key>
 	<integer>30</integer>
 	<key>UserName</key>

@@ -352,6 +352,7 @@ static int ConnectionTest(Class realtime, Class settings, BOOL deliverTest, BOOL
     method_setImplementation(active,prior);
     CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,kCFRunLoopDefaultMode); CFRelease(source);
     Say("connection test stopped");
+    if (serviceMode && appOpened) return 79; // supervisor can resume immediately
     return (event || delivered>0) ? 75 : everLive ? 76 : 78;
 }
 __attribute__((constructor)) static void GNProbe(void) {
