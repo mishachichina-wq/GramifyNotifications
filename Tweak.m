@@ -4,14 +4,39 @@
 #import <objc/message.h>
 #import <dispatch/dispatch.h>
 
-// v0.0.1: deliberately uses only a bounded UIKit background task.
+// v0.0.2: deliberately uses only a bounded UIKit background task.
 // Does not modify Gramify files, SpringBoard, credentials or notification servers.
 static UIBackgroundTaskIdentifier taskID;
 static void (*originalBackground)(id, SEL);
 static BOOL (*originalAppActive)(id, SEL);
 static void (*originalItem)(id, SEL, NSNotification *);
-static BOOL (*originalLaunch)(id, SEL, UIApplication *, NSDictionary *);
 static NSMutableOrderedSet *seen;
+static BOOL requestedThisProcess, realtimeHooked, itemHooked, checkingPermission;
+
+// Diagnostics never include account identifiers, credentials or message contents.
+static void Log(NSString *message) {
+    NSLog(@"[GramifyNotifications] %@", message);
+    @try {
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], message];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSArray *paths = @[@"/var/mobile/GramifyNotifications.log",
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/GramifyNotifications.log"],
+            [NSTemporaryDirectory() stringByAppendingPathComponent:@"GramifyNotifications.log"]];
+        for (NSString *path in paths) {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+            NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (!handle) continue;
+            [handle seekToEndOfFile];
+            [handle writeData:data];
+            [handle closeFile];
+            break;
+        }
+    } @catch (NSException *exception) {
+        NSLog(@"[GramifyNotifications] Could not write diagnostic log: %@", exception.name);
+    }
+}
+
 
 static id Call0(id obj, SEL sel) {
     return [obj respondsToSelector:sel] ? ((id(*)(id, SEL))objc_msgSend)(obj, sel) : nil;
@@ -54,24 +79,50 @@ static void EnterBackground(id self, SEL cmd) {
         taskID = UIBackgroundTaskInvalid;
         if (app.applicationState == UIApplicationStateBackground) originalBackground(self, cmd);
         if (old != UIBackgroundTaskInvalid) [app endBackgroundTask:old];
-        NSLog(@"[GramifyNotifications] background time expired");
+        Log(@"Background time expired");
     }];
     if (taskID == UIBackgroundTaskInvalid) { originalBackground(self, cmd); return; }
-    NSLog(@"[GramifyNotifications] background task started");
+    Log(@"Background task started");
     Void0(self, @selector(connectIfPossible));
 }
-static void Register(UIApplication *app) {
-    if (!app || ![app respondsToSelector:@selector(registerUserNotificationSettings:)]) return;
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if ([defaults boolForKey:@"GN001DidRequestNotifications"]) return;
-    [defaults setBool:YES forKey:@"GN001DidRequestNotifications"];
-    [app registerUserNotificationSettings:[UIUserNotificationSettings settingsForTypes:(UIUserNotificationTypeAlert|UIUserNotificationTypeSound|UIUserNotificationTypeBadge) categories:nil]];
-    NSLog(@"[GramifyNotifications] requested permission");
+static void CheckPermission(NSUInteger attempts) {
+    UIApplication *app = [UIApplication sharedApplication];
+    UIUserNotificationType types = app.currentUserNotificationSettings.types;
+    if (types & UIUserNotificationTypeAlert) {
+        checkingPermission = NO;
+        Log([NSString stringWithFormat:@"Permission granted: %lu", (unsigned long)types]);
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        if (![defaults boolForKey:@"GN002TestScheduled"]) {
+            UILocalNotification *n = [[UILocalNotification alloc] init];
+            n.fireDate = [NSDate dateWithTimeIntervalSinceNow:20];
+            n.alertTitle = @"GramifyNotifications";
+            n.alertBody = @"Test notification 0.0.2";
+            if (types & UIUserNotificationTypeSound) n.soundName = UILocalNotificationDefaultSoundName;
+            n.userInfo = @{@"GNTest": @YES};
+            [app scheduleLocalNotification:n];
+            [defaults setBool:YES forKey:@"GN002TestScheduled"];
+            Log(@"Test notification scheduled for 20 seconds from now");
+        }
+        return;
+    }
+    if (!attempts) {
+        checkingPermission = NO;
+        Log([NSString stringWithFormat:@"No alert permission after registration; types=%lu", (unsigned long)types]);
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        CheckPermission(attempts - 1);
+    });
 }
-static BOOL Launch(id self, SEL cmd, UIApplication *app, NSDictionary *options) {
-    BOOL result = originalLaunch(self, cmd, app, options);
-    if (result) dispatch_async(dispatch_get_main_queue(), ^{ Register(app); });
-    return result;
+static void Register(UIApplication *app) {
+    if (!app || app.applicationState != UIApplicationStateActive) return;
+    if (![app respondsToSelector:@selector(registerUserNotificationSettings:)]) { Log(@"Registration API missing"); return; }
+    if (!requestedThisProcess) {
+        requestedThisProcess = YES;
+        Log([NSString stringWithFormat:@"Requesting permission; current types=%lu", (unsigned long)app.currentUserNotificationSettings.types]);
+        [app registerUserNotificationSettings:[UIUserNotificationSettings settingsForTypes:(UIUserNotificationTypeAlert|UIUserNotificationTypeSound|UIUserNotificationTypeBadge) categories:nil]];
+    }
+    if (!checkingPermission) { checkingPermission = YES; CheckPermission(45); }
 }
 static void Deliver(NSDictionary *info, NSUInteger unread) {
     UIApplication *app = [UIApplication sharedApplication];
@@ -105,7 +156,7 @@ static void Deliver(NSDictionary *info, NSUInteger unread) {
     if (types & UIUserNotificationTypeSound) n.soundName = UILocalNotificationDefaultSoundName;
     if (types & UIUserNotificationTypeBadge) n.applicationIconBadgeNumber = (NSInteger)unread;
     [app presentLocalNotificationNow:n];
-    NSLog(@"[GramifyNotifications] local notification delivered");
+    Log(@"Direct notification delivered");
 }
 static void Item(id self, SEL cmd, NSNotification *note) {
     originalItem(self, cmd, note);
@@ -113,33 +164,53 @@ static void Item(id self, SEL cmd, NSNotification *note) {
     NSUInteger count = ((NSUInteger(*)(id, SEL))objc_msgSend)(self, @selector(unreadCount));
     dispatch_async(dispatch_get_main_queue(), ^{ Deliver(info, count); });
 }
+static void InstallHooks(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    if (![[bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] isEqualToString:@"0.3.21"]) {
+        Log(@"Unexpected app version: only permission/test enabled");
+        return;
+    }
+    Class rt = objc_getClass("SHRealtime"), mon = objc_getClass("SHDirectMonitor");
+    if (!realtimeHooked && rt && class_getInstanceMethod(rt,@selector(appEnteredBackground)) && class_getInstanceMethod(rt,@selector(appActive))) {
+        Hook(rt,@selector(appActive),(IMP)AppActive,(IMP *)&originalAppActive);
+        Hook(rt,@selector(appEnteredBackground),(IMP)EnterBackground,(IMP *)&originalBackground);
+        realtimeHooked = YES;
+        Log(@"Realtime hooks installed");
+    }
+    if (!itemHooked && mon && class_getInstanceMethod(mon,@selector(realtimeItem:)) && class_getInstanceMethod(mon,@selector(unreadCount))) {
+        Hook(mon,@selector(realtimeItem:),(IMP)Item,(IMP *)&originalItem);
+        itemHooked = YES;
+        Log(@"Direct hook installed");
+    }
+    if (!realtimeHooked || !itemHooked) Log([NSString stringWithFormat:@"Hook availability: realtime=%d direct=%d", realtimeHooked, itemHooked]);
+}
+static void Activate(void) {
+    InstallHooks();
+    EndTask();
+    Register([UIApplication sharedApplication]);
+}
 __attribute__((constructor)) static void Init(void) {
     @autoreleasepool {
         NSBundle *bundle = [NSBundle mainBundle];
-        if (![bundle.bundleIdentifier isEqualToString:@"com.samcejko.shutter"] || ![[bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] isEqualToString:@"0.3.21"]) return;
-        Class rt = objc_getClass("SHRealtime"), mon = objc_getClass("SHDirectMonitor"), delegate = objc_getClass("SHAppDelegate");
-        if (!rt || !mon || !delegate || !class_getInstanceMethod(rt,@selector(appEnteredBackground)) || !class_getInstanceMethod(rt,@selector(appActive)) || !class_getInstanceMethod(mon,@selector(realtimeItem:)) || !class_getInstanceMethod(mon,@selector(unreadCount)) || !class_getInstanceMethod(delegate,@selector(application:didFinishLaunchingWithOptions:))) {
-            NSLog(@"[GramifyNotifications] incompatible runtime; no hooks installed"); return;
-        }
+        if (![bundle.bundleIdentifier isEqualToString:@"com.samcejko.shutter"]) return;
         taskID = UIBackgroundTaskInvalid;
         seen = [[NSMutableOrderedSet alloc] init];
-        Hook(rt,@selector(appActive),(IMP)AppActive,(IMP *)&originalAppActive);
-        Hook(rt,@selector(appEnteredBackground),(IMP)EnterBackground,(IMP *)&originalBackground);
-        Hook(mon,@selector(realtimeItem:),(IMP)Item,(IMP *)&originalItem);
-        Hook(delegate,@selector(application:didFinishLaunchingWithOptions:),(IMP)Launch,(IMP *)&originalLaunch);
+        Log([NSString stringWithFormat:@"0.0.2 loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note){
             (void)note;
-            EndTask();
-            Register([UIApplication sharedApplication]);
+            Activate();
         }];
         [[NSNotificationCenter defaultCenter] addObserverForName:@"SHDirectUnreadDidChangeNotification" object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note){
             (void)note;
             UIApplication *app = [UIApplication sharedApplication];
             id monitor = Call0((id)objc_getClass("SHDirectMonitor"), @selector(shared));
-            if (monitor && (app.currentUserNotificationSettings.types & UIUserNotificationTypeBadge)) {
+            if ([monitor respondsToSelector:@selector(unreadCount)] && (app.currentUserNotificationSettings.types & UIUserNotificationTypeBadge)) {
                 app.applicationIconBadgeNumber = (NSInteger)((NSUInteger(*)(id, SEL))objc_msgSend)(monitor, @selector(unreadCount));
             }
         }];
-        NSLog(@"[GramifyNotifications] installed hooks");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            InstallHooks();
+            if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) Activate();
+        });
     }
 }
