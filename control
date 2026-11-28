@@ -1,0 +1,9 @@
+Package: com.gramifynotifications.legacy
+Name: GramifyNotifications
+Version: 0.0.1
+Architecture: iphoneos-arm
+Description: Experimental local Direct notifications for Gramify 0.3.21 on iOS 9.
+Maintainer: GramifyNotifications
+Author: GramifyNotifications
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 9.0), firmware (<< 10.0), com.samcejko.shutter (= 0.3.21)
