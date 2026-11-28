@@ -1,5 +1,5 @@
 ARCHS = armv7
-TARGET = iphone:clang:9.3:9.0
+TARGET := iphone:clang:10.3:9.0
 INSTALL_TARGET_PROCESSES = Shutter
 include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = GramifyNotifications
