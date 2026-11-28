@@ -12,7 +12,7 @@ GramifyBridge_FILES = Bridge.m
 GramifyBridge_CFLAGS = -fobjc-arc
 GramifyBridge_FRAMEWORKS = Foundation
 TOOL_NAME = gramifyd
-gramifyd_ARCHS = arm64
+gramifyd_ARCHS = armv7
 gramifyd_FILES = Daemon.c
 gramifyd_INSTALL_PATH = /usr/bin
 include $(THEOS_MAKE_PATH)/tweak.mk

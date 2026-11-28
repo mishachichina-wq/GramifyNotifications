@@ -8,6 +8,41 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <stdint.h>
+
+
+// Inspect installed binaries without requiring file, od or other utilities.
+static int report_arch(const char *path) {
+    unsigned char b[12];
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "%s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    size_t n = fread(b, 1, sizeof(b), f);
+    fclose(f);
+    if (n != sizeof(b)) {
+        fprintf(stderr, "%s: short header\n", path);
+        return 1;
+    }
+    uint32_t magic = (uint32_t)b[0] | ((uint32_t)b[1]<<8) | ((uint32_t)b[2]<<16) | ((uint32_t)b[3]<<24);
+    uint32_t cpu = (uint32_t)b[4] | ((uint32_t)b[5]<<8) | ((uint32_t)b[6]<<16) | ((uint32_t)b[7]<<24);
+    uint32_t sub = (uint32_t)b[8] | ((uint32_t)b[9]<<8) | ((uint32_t)b[10]<<16) | ((uint32_t)b[11]<<24);
+    if (magic == 0xfeedfaceU || magic == 0xfeedfacfU) {
+        const char *arch = cpu == 12 ? "ARM32" : cpu == 0x0100000cU ? "ARM64" : "other";
+        fprintf(stderr, "%s: %s cpu=0x%x subtype=0x%x\n", path, arch, (unsigned)cpu, (unsigned)sub);
+    } else {
+        fprintf(stderr, "%s: magic=0x%08x (fat or other format)\n", path, (unsigned)magic);
+    }
+    return 0;
+}
+static int report_all(void) {
+    fprintf(stderr, "gramifyd 0.0.10: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
+    int rc = report_arch("/Applications/Shutter.app/Shutter");
+    rc |= report_arch("/Library/MobileSubstrate/DynamicLibraries/GramifyNotifications.dylib");
+    rc |= report_arch("/usr/bin/gramifyd");
+    return rc;
+}
 
 // A finite runtime probe; do not start an authenticated connection.
 // Only the spawned child gets the opt-in environment and injected library.
@@ -60,9 +95,13 @@ static int probe(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--probe")) return probe();
+    if (argc == 2 && !strcmp(argv[1], "--arch")) return report_all();
+    if (argc == 2 && !strcmp(argv[1], "--probe")) {
+        if (report_all()) return 1;
+        return probe();
+    }
     if (argc != 2 || strcmp(argv[1], "--test")) {
-        fprintf(stderr, "Usage: gramifyd --test | --probe\n");
+        fprintf(stderr, "Usage: gramifyd --test | --probe | --arch\n");
         return 2;
     }
     fprintf(stderr, "gramifyd: test in 30 seconds (pid %d)\n", getpid());
