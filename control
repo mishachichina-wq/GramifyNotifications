@@ -1,6 +1,6 @@
 Package: com.gramifynotifications.legacy
 Name: GramifyNotifications
-Version: 0.0.14
+Version: 0.0.15
 Architecture: iphoneos-arm
 Description: Direct wake and bounded headless connection test for Gramify 0.3.21 on iOS 9.
 Maintainer: GramifyNotifications
