@@ -1,8 +1,8 @@
 Package: com.gramifynotifications.legacy
 Name: GramifyNotifications
-Version: 0.0.8
+Version: 0.0.9
 Architecture: iphoneos-arm
-Description: Experimental direct MQTT wake test and local sender cache for Gramify 0.3.21 on iOS 9.
+Description: Direct wake and independent runtime probe for Gramify 0.3.21 on iOS 9.
 Maintainer: GramifyNotifications
 Author: GramifyNotifications
 Section: Tweaks

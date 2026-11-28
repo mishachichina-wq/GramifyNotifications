@@ -7,6 +7,9 @@
 #import <CFNetwork/CFNetwork.h>
 #include <sys/socket.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 // v0.0.8 direct wake experiment: uses the existing Gramify MQTT/TLS socket.
 // No new server, authentication data export or power assertions.
@@ -400,14 +403,34 @@ static void Activate(void) {
     EndTask();
     Register([UIApplication sharedApplication]);
 }
+// Opt-in child-process probe only. No account data, UI, hooks or network.
+// Exit before the normal application entry point is called.
+static void HeadlessProbe(void) {
+    const char *flag = getenv("GN_HEADLESS_PROBE");
+    const char *name = getprogname();
+    if (!flag || strcmp(flag, "1") || !name || strcmp(name, "Shutter")) return;
+    Class realtime = objc_getClass("SHRealtime");
+    Class connection = objc_getClass("SHRealtimeConnection");
+    Class socket = objc_getClass("SHTLSSocket");
+    Class monitor = objc_getClass("SHDirectMonitor");
+    Class settings = objc_getClass("SHSettings");
+    BOOL start = realtime && class_getInstanceMethod(realtime, sel_registerName("start"));
+    BOOL shared = realtime && class_getClassMethod(realtime, sel_registerName("shared"));
+    BOOL event = monitor && class_getInstanceMethod(monitor, sel_registerName("realtimeItem:"));
+    fprintf(stderr, "GN headless probe: pid=%d uid=%d realtime=%d connection=%d tls=%d monitor=%d settings=%d start=%d shared=%d event=%d\n",
+            getpid(), getuid(), realtime!=Nil, connection!=Nil, socket!=Nil, monitor!=Nil, settings!=Nil, start, shared, event);
+    fflush(stderr);
+    _exit(realtime && connection && socket && monitor && settings && start && shared && event ? 73 : 74);
+}
 __attribute__((constructor)) static void Init(void) {
+    HeadlessProbe();
     @autoreleasepool {
         NSBundle *bundle = [NSBundle mainBundle];
         if (![bundle.bundleIdentifier isEqualToString:@"com.samcejko.shutter"]) return;
         taskID = UIBackgroundTaskInvalid;
         seen = [[NSMutableOrderedSet alloc] init];
         senderNames = [[NSMutableDictionary alloc] init];
-        Log([NSString stringWithFormat:@"0.0.8 direct wake loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
+        Log([NSString stringWithFormat:@"0.0.9 headless probe loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note){
             (void)note;
             Activate();
