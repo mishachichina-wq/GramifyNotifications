@@ -10,6 +10,13 @@
 // Experimental iOS 9 SpringBoard bridge. Only an explicit local test event
 // can publish a fixed message for Gramify. No remote or arbitrary input.
 static __weak id observedServer;
+static dispatch_queue_t observedInitQueue;
+static __weak id queueOwner;
+// Preserve the Objective-C init-family ownership convention under ARC.
+typedef id (*QueueInitIMP)(id __attribute__((ns_consumed)), SEL, id) __attribute__((ns_returns_retained));
+static QueueInitIMP oldQueueInit;
+static void (*oldLoadProviders)(id,SEL);
+static void (*oldInternalPublish)(id,SEL,id,id,uint64_t);
 static void (*oldPublish)(id,SEL,id,uint64_t);
 static void (*oldPublishRequest)(id,SEL,id,uint64_t);
 static int token;
@@ -21,12 +28,35 @@ static void BridgeLog(NSString *line) {
     fprintf(f, "%s %s\n", [[[NSDate date] description] UTF8String], [line UTF8String]);
     fclose(f);
 }
+static void RememberServer(id server, NSString *source) {
+    if (!server) return;
+    if (observedServer != server) {
+        observedServer = server;
+        BridgeLog([NSString stringWithFormat:@"Captured existing BBServer via %@", source]);
+    }
+}
+static id __attribute__((ns_returns_retained)) CaptureQueueInit(id __attribute__((ns_consumed)) self, SEL cmd, id q) {
+    id result = oldQueueInit(self,cmd,q);
+    if (result) {
+        if (q) { observedInitQueue = (dispatch_queue_t)q; queueOwner = result; }
+        RememberServer(result,@"initWithQueue:");
+    }
+    return result;
+}
+static void CaptureLoadProviders(id self, SEL cmd) {
+    RememberServer(self,@"loadDataProvidersAndSettings");
+    oldLoadProviders(self,cmd);
+}
+static void CaptureInternalPublish(id self, SEL cmd, id request, id section, uint64_t destinations) {
+    RememberServer(self,@"internal publish");
+    oldInternalPublish(self,cmd,request,section,destinations);
+}
 static void Publish(id self, SEL cmd, id bulletin, uint64_t destinations) {
-    observedServer = self;
+    RememberServer(self,@"publishBulletin:");
     oldPublish(self,cmd,bulletin,destinations);
 }
 static void PublishRequest(id self, SEL cmd, id bulletin, uint64_t destinations) {
-    observedServer = self;
+    RememberServer(self,@"publishBulletinRequest:");
     oldPublishRequest(self,cmd,bulletin,destinations);
 }
 static BOOL SetObject(id obj, SEL selector, id val) {
@@ -43,6 +73,7 @@ static dispatch_queue_t ServerQueue(id server) {
         id queue = object_getIvar(server,ivar);
         if (queue) return (dispatch_queue_t)queue;
     }
+    if (server == queueOwner && observedInitQueue) return observedInitQueue;
     // iOS 9 uses this global queue in some builds. Do not publish on an unknown queue.
     __unsafe_unretained id *ptr = (__unsafe_unretained id *)dlsym(RTLD_DEFAULT,"__BBServerQueue");
     return ptr ? (dispatch_queue_t)*ptr : nil;
@@ -55,7 +86,9 @@ static void Test(void) {
     id server = observedServer;
     Class cls = objc_getClass("BBServer");
     if (!server && [cls respondsToSelector:@selector(sharedInstance)]) server = ((id(*)(id,SEL))objc_msgSend)(cls,@selector(sharedInstance));
-    if (!server || ![server respondsToSelector:@selector(publishBulletin:destinations:)]) { BridgeLog(@"BBServer unavailable; no notification attempted"); return; }
+    if (!server) { BridgeLog(@"BBServer instance unavailable; no notification attempted"); return; }
+    if (![server respondsToSelector:@selector(publishBulletin:destinations:)]) { BridgeLog(@"BBServer instance found; publishBulletin selector unavailable"); return; }
+    BridgeLog(@"BBServer instance found; checking queue");
     dispatch_queue_t q = ServerQueue(server);
     if (!q) { BridgeLog(@"BBServer queue unavailable; no notification attempted"); return; }
     Class bcls = objc_getClass("BBBulletin");
@@ -67,7 +100,7 @@ static void Test(void) {
         NSDate *date = [NSDate date];
         NSString *uid = [[NSProcessInfo processInfo] globallyUniqueString];
         id action = ((id(*)(id,SEL,id,id))objc_msgSend)(acls,@selector(actionWithLaunchBundleID:callblock:),section,nil);
-        if (!b || !action || !SetObject(b,@selector(setSectionID:),section) || !SetObject(b,@selector(setBulletinID:),uid) || !SetObject(b,@selector(setMessage:),@"Daemon test 0.0.5 — Gramify is closed") || !SetObject(b,@selector(setDate:),date) || !SetObject(b,@selector(setDefaultAction:),action)) {
+        if (!b || !action || !SetObject(b,@selector(setSectionID:),section) || !SetObject(b,@selector(setBulletinID:),uid) || !SetObject(b,@selector(setMessage:),@"Daemon test 0.0.6 — Gramify is closed") || !SetObject(b,@selector(setDate:),date) || !SetObject(b,@selector(setDefaultAction:),action)) {
             BridgeLog(@"Required bulletin properties missing"); return;
         }
         SetObject(b,@selector(setTitle:),@"Gramify");
@@ -76,6 +109,7 @@ static void Test(void) {
         SetObject(b,@selector(setPublicationDate:),date);
         SetObject(b,@selector(setLastInterruptDate:),date);
         SetFlag(b,@selector(setClearable:),YES);
+        SetFlag(b,@selector(setShowsMessagePreview:),YES);
         ((void(*)(id,SEL,id,uint64_t))objc_msgSend)(server,@selector(publishBulletin:destinations:),b,15);
         BridgeLog(@"Test bulletin submitted; verify display on device");
     });
@@ -89,7 +123,25 @@ __attribute__((constructor)) static void BridgeInit(void) {
             cls = objc_getClass("BBServer");
         }
         if (cls) {
-            Method m = class_getInstanceMethod(cls,@selector(publishBulletin:destinations:));
+            Method m = class_getInstanceMethod(cls,@selector(initWithQueue:));
+            if (m && method_getNumberOfArguments(m)==3) {
+                oldQueueInit=(QueueInitIMP)method_getImplementation(m);
+                class_replaceMethod(cls,@selector(initWithQueue:),(IMP)CaptureQueueInit,method_getTypeEncoding(m));
+                BridgeLog(@"Hooked BBServer initWithQueue:");
+            }
+            m = class_getInstanceMethod(cls,@selector(loadDataProvidersAndSettings));
+            if (m && method_getNumberOfArguments(m)==2) {
+                oldLoadProviders=(void *)method_getImplementation(m);
+                class_replaceMethod(cls,@selector(loadDataProvidersAndSettings),(IMP)CaptureLoadProviders,method_getTypeEncoding(m));
+                BridgeLog(@"Hooked BBServer loadDataProvidersAndSettings");
+            }
+            m = class_getInstanceMethod(cls,@selector(_publishBulletinRequest:forSectionID:forDestinations:));
+            if (m && method_getNumberOfArguments(m)==5) {
+                oldInternalPublish=(void *)method_getImplementation(m);
+                class_replaceMethod(cls,@selector(_publishBulletinRequest:forSectionID:forDestinations:),(IMP)CaptureInternalPublish,method_getTypeEncoding(m));
+                BridgeLog(@"Hooked BBServer internal publish");
+            }
+            m = class_getInstanceMethod(cls,@selector(publishBulletin:destinations:));
             if (m && method_getNumberOfArguments(m)==4) {
                 oldPublish=(void *)method_getImplementation(m);
                 class_replaceMethod(cls,@selector(publishBulletin:destinations:),(IMP)Publish,method_getTypeEncoding(m));
@@ -101,6 +153,6 @@ __attribute__((constructor)) static void BridgeInit(void) {
             }
         }
         uint32_t result=notify_register_dispatch("com.gramifynotifications.stage1.test", &token, dispatch_get_main_queue(), ^(int t){ (void)t; Test(); });
-        BridgeLog([NSString stringWithFormat:@"0.0.5 stage1 loaded; BBServer=%d test registration=%u",cls!=Nil,result]);
+        BridgeLog([NSString stringWithFormat:@"0.0.6 bridgefix loaded; BBServer=%d test registration=%u",cls!=Nil,result]);
     }
 }
