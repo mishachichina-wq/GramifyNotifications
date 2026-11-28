@@ -9,41 +9,58 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <mach/machine.h>
 
 
-// Inspect installed binaries without requiring file, od or other utilities.
+// Read both thin and universal Mach-O headers without external utilities.
+static uint32_t rd32(const unsigned char *b, int big) {
+    if (big) return ((uint32_t)b[0]<<24)|((uint32_t)b[1]<<16)|((uint32_t)b[2]<<8)|b[3];
+    return ((uint32_t)b[3]<<24)|((uint32_t)b[2]<<16)|((uint32_t)b[1]<<8)|b[0];
+}
+static void print_cpu(uint32_t cpu, uint32_t sub) {
+    fprintf(stderr, "%s cpu=0x%x subtype=0x%x\n", cpu == 12 ? "ARM32" : cpu == 0x0100000cU ? "ARM64" : "other", (unsigned)cpu, (unsigned)sub);
+}
+// Returns an architecture mask, or -1 on invalid/unreadable header.
 static int report_arch(const char *path) {
-    unsigned char b[12];
+    unsigned char b[32];
     FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "%s: %s\n", path, strerror(errno));
-        return 1;
-    }
-    size_t n = fread(b, 1, sizeof(b), f);
+    fprintf(stderr, "%s:\n", path);
+    if (!f) { fprintf(stderr, "%s\n", strerror(errno)); return -1; }
+    if (fread(b, 1, 8, f) != 8) { fclose(f); return -1; }
+    uint32_t magic = rd32(b, 1);
+    int mask = 0;
+    if (magic == 0xcafebabeU || magic == 0xbebafecaU || magic == 0xcafebabfU || magic == 0xbfbafecaU) {
+        int big = magic == 0xcafebabeU || magic == 0xcafebabfU;
+        int wide = magic == 0xcafebabfU || magic == 0xbfbafecaU;
+        uint32_t count = rd32(b+4, big);
+        fprintf(stderr, "FAT slices=%u\n", (unsigned)count);
+        if (!count || count > 64) { fclose(f); return -1; }
+        for (uint32_t i=0; i<count; ++i) {
+            size_t len = wide ? 32 : 20;
+            if (fread(b, 1, len, f) != len) { fclose(f); return -1; }
+            uint32_t cpu=rd32(b,big), sub=rd32(b+4,big);
+            print_cpu(cpu,sub);
+            if (cpu==12) mask|=1; else if (cpu==0x0100000cU) mask|=2;
+        }
+    } else if (magic == 0xcefaedfeU || magic == 0xcffaedfeU || magic == 0xfeedfaceU || magic == 0xfeedfacfU) {
+        int big = magic == 0xfeedfaceU || magic == 0xfeedfacfU;
+        uint32_t cpu=rd32(b+4,big);
+        if (fread(b,1,4,f)!=4) { fclose(f); return -1; }
+        print_cpu(cpu,rd32(b,big));
+        mask=cpu==12 ? 1 : cpu==0x0100000cU ? 2 : 0;
+    } else { fprintf(stderr,"Unknown magic 0x%08x\n",(unsigned)magic); fclose(f); return -1; }
     fclose(f);
-    if (n != sizeof(b)) {
-        fprintf(stderr, "%s: short header\n", path);
-        return 1;
-    }
-    uint32_t magic = (uint32_t)b[0] | ((uint32_t)b[1]<<8) | ((uint32_t)b[2]<<16) | ((uint32_t)b[3]<<24);
-    uint32_t cpu = (uint32_t)b[4] | ((uint32_t)b[5]<<8) | ((uint32_t)b[6]<<16) | ((uint32_t)b[7]<<24);
-    uint32_t sub = (uint32_t)b[8] | ((uint32_t)b[9]<<8) | ((uint32_t)b[10]<<16) | ((uint32_t)b[11]<<24);
-    if (magic == 0xfeedfaceU || magic == 0xfeedfacfU) {
-        const char *arch = cpu == 12 ? "ARM32" : cpu == 0x0100000cU ? "ARM64" : "other";
-        fprintf(stderr, "%s: %s cpu=0x%x subtype=0x%x\n", path, arch, (unsigned)cpu, (unsigned)sub);
-    } else {
-        fprintf(stderr, "%s: magic=0x%08x (fat or other format)\n", path, (unsigned)magic);
-    }
-    return 0;
+    return mask;
 }
 static int report_all(void) {
-    fprintf(stderr, "gramifyd 0.0.10: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
-    int rc = report_arch("/Applications/Shutter.app/Shutter");
-    rc |= report_arch("/Library/MobileSubstrate/DynamicLibraries/GramifyNotifications.dylib");
-    rc |= report_arch("/usr/bin/gramifyd");
-    return rc;
+    fprintf(stderr, "gramifyd 0.0.11: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
+    int app = report_arch("/Applications/Shutter.app/Shutter");
+    int tweak = report_arch("/Library/MobileSubstrate/DynamicLibraries/GramifyNotifications.dylib");
+    int daemon = report_arch("/usr/bin/gramifyd");
+    if (app < 0 || tweak < 0 || daemon < 0) return 1;
+    if (!(app & tweak & 1)) { fprintf(stderr,"No common ARM32 slice; probe skipped\n"); return 1; }
+    return 0;
 }
-
 // A finite runtime probe; do not start an authenticated connection.
 // Only the spawned child gets the opt-in environment and injected library.
 static int probe(void) {
@@ -63,7 +80,16 @@ static int probe(void) {
     char *args[] = {path, NULL};
     char *env[] = {"PATH=/usr/bin:/bin", "HOME=/var/mobile", "USER=mobile", "GN_HEADLESS_PROBE=1", dyld, NULL};
     pid_t pid = -1;
-    int rc = posix_spawn(&pid, path, NULL, NULL, args, env);
+    posix_spawnattr_t attr;
+    int rc = posix_spawnattr_init(&attr);
+    if (rc) { fprintf(stderr,"spawnattr_init: %s (%d)\n",strerror(rc),rc); return 1; }
+    cpu_type_t cpu = CPU_TYPE_ARM;
+    size_t chosen = 0;
+    rc = posix_spawnattr_setbinpref_np(&attr, 1, &cpu, &chosen);
+    fprintf(stderr,"ARM32 spawn preference: rc=%d count=%u\n",rc,(unsigned)chosen);
+    if (rc || chosen != 1) { posix_spawnattr_destroy(&attr); return 1; }
+    rc = posix_spawn(&pid, path, NULL, &attr, args, env);
+    posix_spawnattr_destroy(&attr);
     if (rc) {
         fprintf(stderr, "probe spawn failed: %s (%d)\n", strerror(rc), rc);
         return 1;
