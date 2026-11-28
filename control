@@ -1,8 +1,8 @@
 Package: com.gramifynotifications.legacy
 Name: GramifyNotifications
-Version: 0.0.11
+Version: 0.0.12
 Architecture: iphoneos-arm
-Description: Direct wake and independent runtime probe for Gramify 0.3.21 on iOS 9.
+Description: Direct wake and separate universal runtime probe for Gramify 0.3.21 on iOS 9.
 Maintainer: GramifyNotifications
 Author: GramifyNotifications
 Section: Tweaks

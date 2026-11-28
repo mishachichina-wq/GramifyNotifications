@@ -10,6 +10,11 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <mach/machine.h>
+#include <sys/stat.h>
+#include <limits.h>
+
+#define APP_PATH "/Applications/Shutter.app/Shutter"
+#define PROBE_PATH "/Library/MobileSubstrate/DynamicLibraries/GramifyProbe.dylib"
 
 
 // Read both thin and universal Mach-O headers without external utilities.
@@ -26,6 +31,10 @@ static int report_arch(const char *path) {
     FILE *f = fopen(path, "rb");
     fprintf(stderr, "%s:\n", path);
     if (!f) { fprintf(stderr, "%s\n", strerror(errno)); return -1; }
+    char resolved[PATH_MAX];
+    struct stat st;
+    if (realpath(path,resolved)) fprintf(stderr,"resolved=%s\n",resolved);
+    if (!fstat(fileno(f),&st)) fprintf(stderr,"size=%lld bytes\n",(long long)st.st_size);
     if (fread(b, 1, 8, f) != 8) { fclose(f); return -1; }
     uint32_t magic = rd32(b, 1);
     int mask = 0;
@@ -52,24 +61,30 @@ static int report_arch(const char *path) {
     fclose(f);
     return mask;
 }
-static int report_all(void) {
-    fprintf(stderr, "gramifyd 0.0.11: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
-    int app = report_arch("/Applications/Shutter.app/Shutter");
+// Pick a slice shared by the executable and the dedicated probe library.
+// A 32-bit parent is allowed to request a 64-bit child on a 64-bit device.
+static int report_all(cpu_type_t *selected) {
+    fprintf(stderr, "gramifyd 0.0.12: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
+    int app = report_arch(APP_PATH);
     int tweak = report_arch("/Library/MobileSubstrate/DynamicLibraries/GramifyNotifications.dylib");
+    int lib = report_arch(PROBE_PATH);
     int daemon = report_arch("/usr/bin/gramifyd");
-    if (app < 0 || tweak < 0 || daemon < 0) return 1;
-    if (!(app & tweak & 1)) { fprintf(stderr,"No common ARM32 slice; probe skipped\n"); return 1; }
+    if (app < 0 || tweak < 0 || lib < 0 || daemon < 0) return 1;
+    int common=app & lib;
+    if (!common) { fprintf(stderr,"No common probe slice; probe skipped\n"); return 1; }
+    *selected=(common & 2) ? CPU_TYPE_ARM64 : CPU_TYPE_ARM;
+    fprintf(stderr,"Selected probe architecture: %s\n",*selected==CPU_TYPE_ARM64 ? "ARM64" : "ARM32");
     return 0;
 }
 // A finite runtime probe; do not start an authenticated connection.
 // Only the spawned child gets the opt-in environment and injected library.
-static int probe(void) {
+static int probe(cpu_type_t cpu) {
     if (getuid() != 501 || geteuid() != 501) {
         fprintf(stderr, "Run --probe as mobile (uid 501), not root.\n");
         return 2;
     }
-    char path[] = "/Applications/Shutter.app/Shutter";
-    const char *lib = "/Library/MobileSubstrate/DynamicLibraries/GramifyNotifications.dylib";
+    char path[] = APP_PATH;
+    const char *lib = PROBE_PATH;
     if (access(path, X_OK) || access(lib, R_OK)) {
         fprintf(stderr, "Shutter executable or tweak library unavailable\n");
         return 1;
@@ -83,10 +98,9 @@ static int probe(void) {
     posix_spawnattr_t attr;
     int rc = posix_spawnattr_init(&attr);
     if (rc) { fprintf(stderr,"spawnattr_init: %s (%d)\n",strerror(rc),rc); return 1; }
-    cpu_type_t cpu = CPU_TYPE_ARM;
     size_t chosen = 0;
     rc = posix_spawnattr_setbinpref_np(&attr, 1, &cpu, &chosen);
-    fprintf(stderr,"ARM32 spawn preference: rc=%d count=%u\n",rc,(unsigned)chosen);
+    fprintf(stderr,"%s spawn preference: rc=%d count=%u\n",cpu==CPU_TYPE_ARM64 ? "ARM64" : "ARM32",rc,(unsigned)chosen);
     if (rc || chosen != 1) { posix_spawnattr_destroy(&attr); return 1; }
     rc = posix_spawn(&pid, path, NULL, &attr, args, env);
     posix_spawnattr_destroy(&attr);
@@ -121,10 +135,11 @@ static int probe(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--arch")) return report_all();
+    cpu_type_t selected=0;
+    if (argc == 2 && !strcmp(argv[1], "--arch")) return report_all(&selected);
     if (argc == 2 && !strcmp(argv[1], "--probe")) {
-        if (report_all()) return 1;
-        return probe();
+        if (report_all(&selected)) return 1;
+        return probe(selected);
     }
     if (argc != 2 || strcmp(argv[1], "--test")) {
         fprintf(stderr, "Usage: gramifyd --test | --probe | --arch\n");
