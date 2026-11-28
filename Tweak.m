@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dispatch/dispatch.h>
+#include <stdio.h>
 
 // v0.0.2: deliberately uses only a bounded UIKit background task.
 // Does not modify Gramify files, SpringBoard, credentials or notification servers.
@@ -16,25 +17,22 @@ static BOOL requestedThisProcess, realtimeHooked, itemHooked, checkingPermission
 // Diagnostics never include account identifiers, credentials or message contents.
 static void Log(NSString *message) {
     NSLog(@"[GramifyNotifications] %@", message);
-    @try {
-        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], message];
-        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        NSArray *paths = @[@"/var/mobile/GramifyNotifications.log",
-            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/GramifyNotifications.log"],
-            [NSTemporaryDirectory() stringByAppendingPathComponent:@"GramifyNotifications.log"]];
-        for (NSString *path in paths) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
-            NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
-            if (!handle) continue;
-            [handle seekToEndOfFile];
-            [handle writeData:data];
-            [handle closeFile];
-            break;
-        }
-    } @catch (NSException *exception) {
-        NSLog(@"[GramifyNotifications] Could not write diagnostic log: %@", exception.name);
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], message];
+    const char *utf8 = [line UTF8String];
+    if (!utf8) return;
+    NSArray *paths = @[@"/var/mobile/GramifyNotifications.log",
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/GramifyNotifications.log"],
+        [NSTemporaryDirectory() stringByAppendingPathComponent:@"GramifyNotifications.log"]];
+    for (NSString *path in paths) {
+        const char *filename = [path fileSystemRepresentation];
+        if (!filename) continue;
+        FILE *handle = fopen(filename, "a");
+        if (!handle) continue;
+        int result = fputs(utf8, handle);
+        int closed = fclose(handle);
+        if (result != EOF && closed == 0) return;
     }
+    NSLog(@"[GramifyNotifications] Could not write diagnostic log");
 }
 
 
