@@ -1,8 +1,8 @@
 Package: com.gramifynotifications.legacy
 Name: GramifyNotifications
-Version: 0.0.4
+Version: 0.0.5
 Architecture: iphoneos-arm
-Description: Experimental energy-aware Direct notifications for Gramify 0.3.21 on iOS 9.
+Description: Experimental independent delivery test and local sender cache for Gramify 0.3.21 on iOS 9.
 Maintainer: GramifyNotifications
 Author: GramifyNotifications
 Section: Tweaks

@@ -1,23 +1,25 @@
-# GramifyNotifications 0.0.1 (experimental source)
+# GramifyNotifications 0.0.5 — daemon stage 1
 
-For Gramify 0.3.21, bundle com.samcejko.shutter, 32-bit armv7, iOS 9, rootful MobileSubstrate. The original app is not patched or replaced. Source only: the current environment lacks an armv7 Mach-O linker and Apple SDK; no signed dylib or installable DEB is included. No device testing has been done.
+For Gramify 0.3.21, rootful jailbroken iOS 9 on iPhone SE (arm64 SpringBoard, armv7 Shutter). Source only, not compiled or tested on iOS. The normal Direct path is based on the working 0.0.3, with a persistent, account-scoped sender name cache (max 1024 entries, batched writes; no credentials or message text in the cache). The failed ECO background-fetch code is removed. Real Direct notifications still stop at the normal background expiry.
 
 ## Build
-Use Theos with a toolchain supporting armv7, iOS 9.3 SDK (or override TARGET with 9.2 if that SDK is installed), and ldid. Modern macOS Xcode alone may lack armv7. See https://theos.dev/docs/installation-linux and https://github.com/tpoechtrager/cctools-port. From this folder:
+Replace the files in the root of the existing GitHub repository; also upload the `layout` folder with its nested LaunchDaemons plist. Keep the existing `.github/workflows/build.yml`. The Makefile keeps the proven iOS 10.3 SDK with iOS 9.0 deployment and builds the app tweak for armv7 and the bridge and test tool for arm64. Run the existing workflow.
 
-```
-make clean package FINALPACKAGE=1
-```
+## Device test
+1. Install the resulting DEB over 0.0.4 and respring (do not reboot a tethered downgrade). Keep SBAppUsesLocalNotifications=YES in Shutter's Info.plist. UIBackgroundModes=fetch is not used by this release; remove only the fetch entry if it was added for 0.0.4.
+2. Open Gramify, load Direct, and let a real Direct notification arrive while Gramify is backgrounded; this also gives the bridge a chance to observe the existing BBServer. Then force-close Gramify.
+3. In a root terminal or root SSH session, run:
 
-The result will be under packages/ if compilation succeeds. Check that the dylib is armv7 and the package architecture is iphoneos-arm. A draft GitHub Actions workflow is provided as an alternate build path; it has not been run and may need a legacy linker or SDK configuration change. Do not install a package that fails to link/sign.
+   ```sh
+   launchctl load /Library/LaunchDaemons/com.gramifynotifications.stage1.plist
+   launchctl start com.gramifynotifications.stage1
+   ```
 
-## Test on device
-1. Install the newly built DEB with Filza or Cydia. Quit and reopen Gramify (do not reboot a tethered device).
-2. Accept notifications. Go to Settings > Notifications > Gramify and enable Lock Screen and sounds if listed.
-3. While Gramify is logged in, go Home and lock the phone. Send a new Direct from another account after 10–20 seconds. Repeat after 60 seconds and 5 minutes.
-4. Check whether a notification arrives, its badge and text. Own messages and video-call/action events are intentionally skipped. Name is shown only when supplied in the event.
-5. If it does not work, inspect device syslog for [GramifyNotifications] lines (e.g. idevicesyslog over USB), without posting unrelated private logs. No message content is logged by the tweak.
-6. Remove GramifyNotifications through Cydia to undo; close and reopen Gramify. No replacement app files or persistent daemons are installed.
+   Lock the screen. The job starts an unprivileged mobile-user process, waits 30 seconds of available runtime, posts one fixed local test event, then exits. No KeepAlive, RunAtLoad, recurring timer, power assertion, network connection or Instagram session access. Deep sleep can defer this timer or delivery. A test message should read `Daemon test 0.0.5 — Gramify is closed` if the private SpringBoard bridge works. It is not a real Instagram notification and tests only the independent delivery path. Sound and badges are not tested by this probe.
+4. Logs: `/var/mobile/GramifyDaemon.log`, `/var/mobile/GramifyBridge.log`, and `/var/mobile/GramifyNotifications.log`. If BBServer is unavailable, the bridge logs the failure instead of guessing. If the device is stable but the first test did not show, send one normal Direct notification with Gramify open then backgrounded, force-close Gramify again and retry the launchctl start command.
+5. After the test, run `launchctl unload /Library/LaunchDaemons/com.gramifynotifications.stage1.plist`. Unload before uninstalling or downgrading. If the bridge causes a SpringBoard crash or Safe Mode, uninstall GramifyNotifications or remove only GramifyBridge.dylib and GramifyBridge.plist via SSH and respring. Keep the working 0.0.3 DEB for recovery.
 
-## Limits
-Uses an ordinary UIKit background task, which iOS may expire after a short time and may suspend sooner. This is not Apple Push Notification Service and cannot receive after termination, reboot, or when suspended. Long-term background operation requires a separate, tested approach. Uses a bounded in-memory deduplication set, and only handles live add events with a known sender and ID; payload schema and all permissions must be tested. The unread badge is updated on realtime item and unread-change events; full read/reset sync and reliable sender-name lookup have not been tested. Default notification preview contains message text when available; iOS lock-screen settings govern visibility. No vibration override or call alerts implemented.
+## Limitations
+This is stage 1 only: it does not implement a standalone Instagram MQTT/TLS client, account authorization, reconnect, or sleep/wake keepalives. The bridge calls private BulletinBoard APIs and is not guaranteed to work on iOS 9.3. The test is explicitly requested and uses only a fixed message; it does not establish that all user notification preferences are honored by this bridge. Do not enable automatic scheduling or network handling until these are validated. Actual battery impact is unmeasured. Do not copy session secrets into source files, logs, or a public GitHub repository.
+
+References for design: https://theapplewiki.com/wiki/Dev:BulletinBoard.framework and https://github.com/ObscureMosquito/Skyglow-Notifications-Client (architecture reference only, no code copied).

@@ -1,0 +1,106 @@
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <dispatch/dispatch.h>
+#include <notify.h>
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+// Experimental iOS 9 SpringBoard bridge. Only an explicit local test event
+// can publish a fixed message for Gramify. No remote or arbitrary input.
+static __weak id observedServer;
+static void (*oldPublish)(id,SEL,id,uint64_t);
+static void (*oldPublishRequest)(id,SEL,id,uint64_t);
+static int token;
+static NSTimeInterval lastTest;
+static void BridgeLog(NSString *line) {
+    NSLog(@"[GramifyBridge] %@", line);
+    FILE *f = fopen("/var/mobile/GramifyBridge.log", "a");
+    if (!f) return;
+    fprintf(f, "%s %s\n", [[[NSDate date] description] UTF8String], [line UTF8String]);
+    fclose(f);
+}
+static void Publish(id self, SEL cmd, id bulletin, uint64_t destinations) {
+    observedServer = self;
+    oldPublish(self,cmd,bulletin,destinations);
+}
+static void PublishRequest(id self, SEL cmd, id bulletin, uint64_t destinations) {
+    observedServer = self;
+    oldPublishRequest(self,cmd,bulletin,destinations);
+}
+static BOOL SetObject(id obj, SEL selector, id val) {
+    if (![obj respondsToSelector:selector]) return NO;
+    ((void(*)(id,SEL,id))objc_msgSend)(obj,selector,val);
+    return YES;
+}
+static void SetFlag(id obj, SEL selector, BOOL val) {
+    if ([obj respondsToSelector:selector]) ((void(*)(id,SEL,BOOL))objc_msgSend)(obj,selector,val);
+}
+static dispatch_queue_t ServerQueue(id server) {
+    Ivar ivar = class_getInstanceVariable([server class], "_queue");
+    if (ivar && ivar_getTypeEncoding(ivar) && ivar_getTypeEncoding(ivar)[0]=='@') {
+        id queue = object_getIvar(server,ivar);
+        if (queue) return (dispatch_queue_t)queue;
+    }
+    // iOS 9 uses this global queue in some builds. Do not publish on an unknown queue.
+    __unsafe_unretained id *ptr = (__unsafe_unretained id *)dlsym(RTLD_DEFAULT,"__BBServerQueue");
+    return ptr ? (dispatch_queue_t)*ptr : nil;
+}
+static void Test(void) {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now-lastTest < 30) return;
+    lastTest = now;
+    BridgeLog(@"Independent test event received");
+    id server = observedServer;
+    Class cls = objc_getClass("BBServer");
+    if (!server && [cls respondsToSelector:@selector(sharedInstance)]) server = ((id(*)(id,SEL))objc_msgSend)(cls,@selector(sharedInstance));
+    if (!server || ![server respondsToSelector:@selector(publishBulletin:destinations:)]) { BridgeLog(@"BBServer unavailable; no notification attempted"); return; }
+    dispatch_queue_t q = ServerQueue(server);
+    if (!q) { BridgeLog(@"BBServer queue unavailable; no notification attempted"); return; }
+    Class bcls = objc_getClass("BBBulletin");
+    Class acls = objc_getClass("BBAction");
+    if (!bcls || !acls || ![acls respondsToSelector:@selector(actionWithLaunchBundleID:callblock:)]) { BridgeLog(@"Bulletin classes unavailable"); return; }
+    dispatch_async(q, ^{
+        id b = [[bcls alloc] init];
+        NSString *section = @"com.samcejko.shutter";
+        NSDate *date = [NSDate date];
+        NSString *uid = [[NSProcessInfo processInfo] globallyUniqueString];
+        id action = ((id(*)(id,SEL,id,id))objc_msgSend)(acls,@selector(actionWithLaunchBundleID:callblock:),section,nil);
+        if (!b || !action || !SetObject(b,@selector(setSectionID:),section) || !SetObject(b,@selector(setBulletinID:),uid) || !SetObject(b,@selector(setMessage:),@"Daemon test 0.0.5 — Gramify is closed") || !SetObject(b,@selector(setDate:),date) || !SetObject(b,@selector(setDefaultAction:),action)) {
+            BridgeLog(@"Required bulletin properties missing"); return;
+        }
+        SetObject(b,@selector(setTitle:),@"Gramify");
+        SetObject(b,@selector(setRecordID:),uid);
+        SetObject(b,@selector(setPublisherBulletinID:),uid);
+        SetObject(b,@selector(setPublicationDate:),date);
+        SetObject(b,@selector(setLastInterruptDate:),date);
+        SetFlag(b,@selector(setClearable:),YES);
+        ((void(*)(id,SEL,id,uint64_t))objc_msgSend)(server,@selector(publishBulletin:destinations:),b,15);
+        BridgeLog(@"Test bulletin submitted; verify display on device");
+    });
+}
+__attribute__((constructor)) static void BridgeInit(void) {
+    @autoreleasepool {
+        if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
+        Class cls = objc_getClass("BBServer");
+        if (!cls) {
+            dlopen("/System/Library/PrivateFrameworks/BulletinBoard.framework/BulletinBoard", RTLD_LAZY | RTLD_LOCAL);
+            cls = objc_getClass("BBServer");
+        }
+        if (cls) {
+            Method m = class_getInstanceMethod(cls,@selector(publishBulletin:destinations:));
+            if (m && method_getNumberOfArguments(m)==4) {
+                oldPublish=(void *)method_getImplementation(m);
+                class_replaceMethod(cls,@selector(publishBulletin:destinations:),(IMP)Publish,method_getTypeEncoding(m));
+            }
+            m = class_getInstanceMethod(cls,@selector(publishBulletinRequest:destinations:));
+            if (m && method_getNumberOfArguments(m)==4) {
+                oldPublishRequest=(void *)method_getImplementation(m);
+                class_replaceMethod(cls,@selector(publishBulletinRequest:destinations:),(IMP)PublishRequest,method_getTypeEncoding(m));
+            }
+        }
+        uint32_t result=notify_register_dispatch("com.gramifynotifications.stage1.test", &token, dispatch_get_main_queue(), ^(int t){ (void)t; Test(); });
+        BridgeLog([NSString stringWithFormat:@"0.0.5 stage1 loaded; BBServer=%d test registration=%u",cls!=Nil,result]);
+    }
+}
