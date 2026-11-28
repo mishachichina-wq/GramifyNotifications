@@ -65,7 +65,7 @@ static int report_arch(const char *path) {
 // Pick a slice shared by the executable and the dedicated probe library.
 // A 32-bit parent is allowed to request a 64-bit child on a 64-bit device.
 static int report_all(cpu_type_t *selected, const char **app_path) {
-    fprintf(stderr, "gramifyd 0.0.13: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
+    fprintf(stderr, "gramifyd 0.0.14: process=%u-bit\n", (unsigned)(sizeof(void *)*8));
     int normal = report_arch(APP_PATH);
     int stashed = -1;
     struct stat normal_st, stash_st;
@@ -94,11 +94,11 @@ static int report_all(cpu_type_t *selected, const char **app_path) {
     fprintf(stderr,"Selected probe architecture: %s\n",*selected==CPU_TYPE_ARM64 ? "ARM64" : "ARM32");
     return 0;
 }
-// A finite runtime probe; do not start an authenticated connection.
+// A finite runtime probe or explicitly requested connection test.
 // Only the spawned child gets the opt-in environment and injected library.
-static int probe(cpu_type_t cpu, const char *app_path) {
+static int probe(cpu_type_t cpu, const char *app_path, int connect_test) {
     if (getuid() != 501 || geteuid() != 501) {
-        fprintf(stderr, "Run --probe as mobile (uid 501), not root.\n");
+        fprintf(stderr, "Run --probe or --connect-test as mobile (uid 501), not root.\n");
         return 2;
     }
     char path[PATH_MAX];
@@ -112,7 +112,7 @@ static int probe(cpu_type_t cpu, const char *app_path) {
     int n = snprintf(dyld, sizeof(dyld), "DYLD_INSERT_LIBRARIES=%s", lib);
     if (n < 0 || (size_t)n >= sizeof(dyld)) return 1;
     char *args[] = {path, NULL};
-    char *env[] = {"PATH=/usr/bin:/bin", "HOME=/var/mobile", "USER=mobile", "GN_HEADLESS_PROBE=1", dyld, NULL};
+    char *env[] = {"PATH=/usr/bin:/bin", "HOME=/var/mobile", "USER=mobile", connect_test ? "GN_HEADLESS_CONNECT=1" : "GN_HEADLESS_PROBE=1", dyld, NULL};
     pid_t pid = -1;
     posix_spawnattr_t attr;
     int rc = posix_spawnattr_init(&attr);
@@ -127,15 +127,17 @@ static int probe(cpu_type_t cpu, const char *app_path) {
         fprintf(stderr, "probe spawn failed: %s (%d)\n", strerror(rc), rc);
         return 1;
     }
-    fprintf(stderr, "probe child pid=%d; waiting up to 5 seconds\n", pid);
-    for (int i = 0; i < 50; i++) {
+    int limit = connect_test ? 800 : 50;
+    fprintf(stderr, "child pid=%d; waiting up to %d seconds\n", pid, limit / 10);
+    for (int i = 0; i < limit; i++) {
         int status = 0;
         pid_t ret = waitpid(pid, &status, WNOHANG);
         if (ret == pid) {
             if (WIFEXITED(status)) {
                 int code = WEXITSTATUS(status);
-                fprintf(stderr, "probe exit=%d (%s)\n", code, code == 73 ? "runtime classes found" : code == 74 ? "runtime incomplete" : "probe not confirmed");
-                return code == 73 ? 0 : 1;
+                const char *result = code == 73 ? "runtime classes found" : code == 74 ? "runtime incomplete" : code == 75 ? "Direct event received" : code == 76 ? "MQTT live, no Direct event" : code == 77 ? "no existing session in this process" : code == 78 ? "MQTT not live during test" : "test not confirmed";
+                fprintf(stderr, "child exit=%d (%s)\n", code, result);
+                return (code == 73 || code == 75 || code == 76) ? 0 : 1;
             }
             if (WIFSIGNALED(status)) fprintf(stderr, "probe child signal=%d\n", WTERMSIG(status));
             return 1;
@@ -149,7 +151,7 @@ static int probe(cpu_type_t cpu, const char *app_path) {
     // Kill only our own child, never the existing Gramify process or SpringBoard.
     kill(pid, SIGKILL);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-    fprintf(stderr, "probe timed out; child stopped; no headless runtime confirmed\n");
+    fprintf(stderr, "test timed out; child stopped\n");
     return 1;
 }
 
@@ -157,12 +159,12 @@ int main(int argc, char **argv) {
     cpu_type_t selected=0;
     const char *app_path = NULL;
     if (argc == 2 && !strcmp(argv[1], "--arch")) return report_all(&selected, &app_path);
-    if (argc == 2 && !strcmp(argv[1], "--probe")) {
+    if (argc == 2 && (!strcmp(argv[1], "--probe") || !strcmp(argv[1], "--connect-test"))) {
         if (report_all(&selected, &app_path)) return 1;
-        return probe(selected, app_path);
+        return probe(selected, app_path, !strcmp(argv[1], "--connect-test"));
     }
     if (argc != 2 || strcmp(argv[1], "--test")) {
-        fprintf(stderr, "Usage: gramifyd --test | --probe | --arch\n");
+        fprintf(stderr, "Usage: gramifyd --test | --probe | --arch | --connect-test\n");
         return 2;
     }
     fprintf(stderr, "gramifyd: test in 30 seconds (pid %d)\n", getpid());
