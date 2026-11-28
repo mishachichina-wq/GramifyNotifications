@@ -5,13 +5,18 @@
 #import <dispatch/dispatch.h>
 #include <stdio.h>
 
-// v0.0.2: deliberately uses only a bounded UIKit background task.
+// v0.0.3: deliberately uses only a bounded UIKit background task.
 // Does not modify Gramify files, SpringBoard, credentials or notification servers.
 static UIBackgroundTaskIdentifier taskID;
 static void (*originalBackground)(id, SEL);
 static BOOL (*originalAppActive)(id, SEL);
 static void (*originalItem)(id, SEL, NSNotification *);
 static NSMutableOrderedSet *seen;
+// In-memory only; the user IDs and names are not written to diagnostic logs.
+static NSMutableDictionary *senderNames;
+static NSString *cacheAccount;
+static id (*originalThreadFromJSON)(id, SEL, id);
+static BOOL threadHooked;
 static BOOL requestedThisProcess, realtimeHooked, itemHooked, checkingPermission;
 
 // Diagnostics never include account identifiers, credentials or message contents.
@@ -56,6 +61,58 @@ static BOOL Hook(Class cls, SEL sel, IMP replacement, IMP *previous) {
     class_replaceMethod(cls, sel, replacement, method_getTypeEncoding(method));
     return YES;
 }
+// Only call cache routines on the main queue. A thread contains SHUser models
+// (pk, fullName, username), not necessarily the complete user in each MQTT item.
+static void EnsureAccountCache(void) {
+    NSString *account = String(Call0((id)objc_getClass("SHSettings"), @selector(userId)));
+    if (![cacheAccount isEqualToString:account]) {
+        [senderNames removeAllObjects];
+        cacheAccount = [account copy];
+    }
+}
+static NSDictionary *NamesFromThread(id thread) {
+    id users = Call0(thread, @selector(users));
+    if (![users isKindOfClass:[NSArray class]]) return nil;
+    NSMutableDictionary *names = [NSMutableDictionary dictionary];
+    for (id user in users) {
+        NSDictionary *json = Dict(user);
+        NSString *pk = json ? (String(json[@"pk"]) ?: String(json[@"id"])) : String(Call0(user, @selector(pk)));
+        NSString *fullName = json ? String(json[@"full_name"]) : String(Call0(user, @selector(fullName)));
+        NSString *username = json ? String(json[@"username"]) : String(Call0(user, @selector(username)));
+        NSString *name = fullName.length ? fullName : username;
+        if (pk.length && name.length) names[pk] = name;
+    }
+    return [names copy];
+}
+static id ThreadFromJSON(id self, SEL cmd, id json) {
+    id thread = originalThreadFromJSON(self, cmd, json);
+    NSDictionary *names = NamesFromThread(thread);
+    if (names.count) {
+        NSString *account = [String(Call0((id)objc_getClass("SHSettings"), @selector(userId))) copy];
+        void (^store)(void) = ^{
+            EnsureAccountCache();
+            if (!account.length || ![cacheAccount isEqualToString:account]) return;
+            if (senderNames.count + names.count > 4096) [senderNames removeAllObjects];
+            [senderNames addEntriesFromDictionary:names];
+        };
+        if ([NSThread isMainThread]) store();
+        else dispatch_async(dispatch_get_main_queue(), store);
+    }
+    return thread;
+}
+static NSString *SenderName(NSDictionary *item, NSString *senderID) {
+    EnsureAccountCache();
+    NSDictionary *user = Dict(item[@"user"]);
+    NSString *userPK = String(user[@"pk"]) ?: String(user[@"id"]);
+    NSString *name = nil;
+    if (!userPK.length || [userPK isEqualToString:senderID]) {
+        name = String(user[@"full_name"]);
+        if (!name.length) name = String(user[@"username"]);
+    }
+    if (!name.length) name = String(item[@"username"]);
+    if (!name.length) name = String(senderNames[senderID]);
+    return name;
+}
 static void EndTask(void) {
     UIBackgroundTaskIdentifier old = taskID;
     taskID = UIBackgroundTaskInvalid;
@@ -89,18 +146,6 @@ static void CheckPermission(NSUInteger attempts) {
     if (types & UIUserNotificationTypeAlert) {
         checkingPermission = NO;
         Log([NSString stringWithFormat:@"Permission granted: %lu", (unsigned long)types]);
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        if (![defaults boolForKey:@"GN002TestScheduled"]) {
-            UILocalNotification *n = [[UILocalNotification alloc] init];
-            n.fireDate = [NSDate dateWithTimeIntervalSinceNow:20];
-            n.alertTitle = @"GramifyNotifications";
-            n.alertBody = @"Test notification 0.0.2";
-            if (types & UIUserNotificationTypeSound) n.soundName = UILocalNotificationDefaultSoundName;
-            n.userInfo = @{@"GNTest": @YES};
-            [app scheduleLocalNotification:n];
-            [defaults setBool:YES forKey:@"GN002TestScheduled"];
-            Log(@"Test notification scheduled for 20 seconds from now");
-        }
         return;
     }
     if (!attempts) {
@@ -147,10 +192,12 @@ static void Deliver(NSDictionary *info, NSUInteger unread) {
     NSString *body = String(item[@"text"]);
     if (!body.length) body = @"New Direct message";
     if (body.length > 200) body = [body substringToIndex:200];
-    NSString *name = String(Dict(item[@"user"])[@"username"]) ?: String(item[@"username"]);
+    NSString *name = SenderName(item, senderID);
     UILocalNotification *n = [[UILocalNotification alloc] init];
-    n.alertTitle = name.length ? name : @"Gramify";
-    n.alertBody = body;
+    n.alertTitle = @"Gramify";
+    // iOS 9 may display the app name rather than the alert title on its lock screen.
+    n.alertBody = name.length ? [NSString stringWithFormat:@"%@: %@", name, body] : body;
+    Log([NSString stringWithFormat:@"Sender lookup: %@; cached entries=%lu", name.length ? @"resolved" : @"not found", (unsigned long)senderNames.count]);
     if (types & UIUserNotificationTypeSound) n.soundName = UILocalNotificationDefaultSoundName;
     if (types & UIUserNotificationTypeBadge) n.applicationIconBadgeNumber = (NSInteger)unread;
     [app presentLocalNotificationNow:n];
@@ -169,6 +216,11 @@ static void InstallHooks(void) {
         return;
     }
     Class rt = objc_getClass("SHRealtime"), mon = objc_getClass("SHDirectMonitor");
+    Class threadClass = objc_getClass("SHDirectThread");
+    if (!threadHooked && threadClass) {
+        threadHooked = Hook(object_getClass(threadClass), @selector(fromJSON:), (IMP)ThreadFromJSON, (IMP *)&originalThreadFromJSON);
+        Log(threadHooked ? @"Thread sender-cache hook installed" : @"Thread sender-cache hook unavailable");
+    }
     if (!realtimeHooked && rt && class_getInstanceMethod(rt,@selector(appEnteredBackground)) && class_getInstanceMethod(rt,@selector(appActive))) {
         Hook(rt,@selector(appActive),(IMP)AppActive,(IMP *)&originalAppActive);
         Hook(rt,@selector(appEnteredBackground),(IMP)EnterBackground,(IMP *)&originalBackground);
@@ -193,7 +245,8 @@ __attribute__((constructor)) static void Init(void) {
         if (![bundle.bundleIdentifier isEqualToString:@"com.samcejko.shutter"]) return;
         taskID = UIBackgroundTaskInvalid;
         seen = [[NSMutableOrderedSet alloc] init];
-        Log([NSString stringWithFormat:@"0.0.2 loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
+        senderNames = [[NSMutableDictionary alloc] init];
+        Log([NSString stringWithFormat:@"0.0.3 loaded; bundle=%@ version=%@", bundle.bundleIdentifier, [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]]);
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note){
             (void)note;
             Activate();
