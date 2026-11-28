@@ -62,9 +62,13 @@ static id GetIf(id obj, SEL sel) {
 }
 static NSString *Clip(NSString *s,NSUInteger limit) {
     if(s.length<=limit) return s;
-    NSRange r=[s rangeOfComposedCharacterSequencesForRange:NSMakeRange(0,limit)];
-    if(NSMaxRange(r)>limit) r.length=r.length>0 ? [s rangeOfComposedCharacterSequenceAtIndex:limit-1].location : 0;
-    return r.length ? [s substringWithRange:r] : @"…";
+    if(!limit) return @"";
+    // Use the C CoreFoundation API, not an Objective-C struct return
+    // (objc_msgSend_stret is missing from this armv7 SDK's libobjc stub).
+    CFRange r=CFStringGetRangeOfComposedCharactersAtIndex((__bridge CFStringRef)s,(CFIndex)limit);
+    NSUInteger end=limit;
+    if(r.location>=0 && (NSUInteger)r.location<end) end=(NSUInteger)r.location;
+    return end ? [s substringToIndex:end] : @"…";
 }
 static void CollectNames(NSArray *threads,NSMutableDictionary *names) {
     for(id thread in threads) {

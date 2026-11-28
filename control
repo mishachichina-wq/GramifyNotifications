@@ -1,6 +1,6 @@
 Package: com.gramifynotifications.legacy
 Name: GramifyNotifications
-Version: 0.0.18
+Version: 0.0.19
 Architecture: iphoneos-arm
 Description: Experimental automatic independent Direct notifications for Gramify 0.3.21 on iOS 9.
 Maintainer: GramifyNotifications
